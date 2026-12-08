@@ -238,6 +238,47 @@ export function createPaymentRequest(ctx, actor, { code, amount, key }) {
   });
 }
 
+// Variante : la caisse ne tape pas un code à 8 chiffres mais utilise une CARTE physique (scan QR ou saisie du numéro
+// imprimé). On retrouve d'abord le portefeuille via lookupByCard (dans cards.js, appelé par la route), puis on crée
+// ici une demande de paiement direct — sans paycode préalable. Le client reçoit la demande sur son téléphone et valide
+// avec son code secret, exactement comme pour un paiement avec code : la carte ne remplace jamais le code secret.
+export function createPaymentRequestByWallet(ctx, actor, { walletId, amount, key }) {
+  const { db, cfg } = ctx;
+  const amt = parseAmount(amount, { max: cfg.caps.maxPaymentSingle });
+  const idem = cleanKey(key, actor.id);
+  return tx(db, () => {
+    const prev = db.prepare('SELECT id, amount, wallet_id FROM payment_requests WHERE idempotency_key = ?').get(idem);
+    if (prev) {
+      if (prev.amount !== amt || prev.wallet_id !== walletId) throw new HttpError(409, 'key_reuse', 'Clé déjà utilisée pour une autre opération');
+      return counterView(ctx, loadRequest(db, prev.id));
+    }
+    const w = db.prepare('SELECT id, balance, status FROM wallets WHERE id = ?').get(walletId);
+    if (!w) throw new HttpError(404, 'no_wallet', 'Portefeuille introuvable');
+    if (w.status !== 'active') throw new HttpError(409, 'wallet_blocked', 'Portefeuille bloqué');
+    if (amt > w.balance) throw new HttpError(409, 'insufficient_funds', 'Solde insuffisant', { balance: w.balance });
+    const now = ctx.now();
+    // On fabrique un paycode interne, immédiatement marqué utilisé : la table payment_requests exige un pay_code_id.
+    // Ce paycode n'est jamais affiché au client (sert uniquement de lien vers la demande, pour la traçabilité).
+    let pcId;
+    for (let i = 0; i < 20; i++) {
+      const code = `CARD-${randomBytes(6).toString('base64url')}`.slice(0, 16);
+      try {
+        const r = db.prepare("INSERT INTO pay_codes (wallet_id, code, status, expires_at, created_at) VALUES (?,?,'used',?,?)").run(w.id, code, now + 300_000, now);
+        pcId = Number(r.lastInsertRowid);
+        break;
+      } catch (e) { if (!/UNIQUE/i.test(String(e.message))) throw e; }
+    }
+    if (!pcId) throw new HttpError(503, 'busy', 'Réessayez dans un instant');
+    const id = newId('pr');
+    db.prepare(
+      `INSERT INTO payment_requests (id, wallet_id, pay_code_id, amount, station_id, cashier_id, status, idempotency_key, created_at, expires_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    ).run(id, w.id, pcId, amt, actor.station_id, actor.id, 'awaiting', idem, now, now + cfg.paymentRequestTtlSeconds * 1000);
+    audit(ctx, { actorId: actor.id, action: 'payment_requested_by_card', target: id, details: { amount: amt, walletId: w.id } });
+    return counterView(ctx, loadRequest(db, id));
+  });
+}
+
 export function getPaymentRequestForCounter(ctx, actor, id) {
   const r = loadRequest(ctx.db, id);
   if (!r || (actor.role !== 'manager' && r.cashier_id !== actor.id)) {
@@ -349,16 +390,21 @@ export function refundPayment(ctx, actor, { ledgerId, reason }) {
 }
 
 // Paiements d'un jour (pour la liste « annuler / rembourser »).
-export function listPayments(ctx, actor, { dayMs }) {
+// Cloisonnement par station : un caissier ou un gérant ne voit que les paiements de SA station.
+// L'administrateur (rôle « siège ») voit toutes les stations, ou peut filtrer sur une station précise.
+export function listPayments(ctx, actor, { dayMs, stationId }) {
   const from = dayMs ?? dayStart(ctx.now());
-  const stationFilter = actor.role === 'manager' ? null : actor.station_id;
+  const askedStation = stationId !== undefined && stationId !== null && stationId !== '' ? Number(stationId) : null;
+  // caissier et gérant : forcés sur leur propre station ; administrateur : station au choix, ou toutes.
+  const stationFilter = actor.role === 'admin' ? askedStation : actor.station_id;
   const rows = ctx.db
     .prepare(
-      `SELECT l.id, l.created_at, -l.amount AS amount, pr.cashier_id, cu.name AS cashier_name, u.name AS customer_name, r.id AS refund_id
+      `SELECT l.id, l.created_at, -l.amount AS amount, pr.cashier_id, cu.name AS cashier_name, u.name AS customer_name, s.name AS station, r.id AS refund_id
          FROM ledger l
          JOIN wallets w ON w.id = l.wallet_id JOIN users u ON u.id = w.user_id
          LEFT JOIN payment_requests pr ON pr.ledger_id = l.id
          LEFT JOIN users cu ON cu.id = pr.cashier_id
+         LEFT JOIN stations s ON s.id = l.station_id
          LEFT JOIN ledger r ON r.refund_of = l.id
         WHERE l.kind = 'payment' AND l.created_at >= ? AND l.created_at < ? AND (? IS NULL OR l.station_id = ?)
         ORDER BY l.id DESC LIMIT 200`,
@@ -371,6 +417,7 @@ export function listPayments(ctx, actor, { dayMs }) {
     amount: r.amount,
     customer: shortName(r.customer_name),
     cashier: r.cashier_name,
+    station: r.station,
     refunded: !!r.refund_id,
     canRefund:
       !r.refund_id &&
@@ -438,34 +485,39 @@ export function checkIntegrity(ctx) {
   return { ok: problems.length === 0, problems, wallets: wallets.n, outstanding: wallets.total };
 }
 
-export function daySummary(ctx, { dayMs }) {
+export function daySummary(ctx, actor, { dayMs, stationId } = {}) {
   const { db } = ctx;
   const from = dayMs ?? dayStart(ctx.now());
   const to = from + DAY_MS;
+  // Cloisonnement : un gérant ne voit que sa station ; un administrateur voit tout, ou une station au choix.
+  // Appel sans actor (tests, scripts) : aucun filtre, vue globale.
+  const askedStation = stationId !== undefined && stationId !== null && stationId !== '' ? Number(stationId) : null;
+  const stationFilter = !actor ? null : actor.role === 'admin' ? askedStation : actor.station_id ?? null;
   const rows = db
-    .prepare('SELECT kind, COUNT(*) AS n, COALESCE(SUM(amount),0) AS total FROM ledger WHERE created_at >= ? AND created_at < ? GROUP BY kind')
-    .all(from, to);
+    .prepare('SELECT kind, COUNT(*) AS n, COALESCE(SUM(amount),0) AS total FROM ledger WHERE created_at >= ? AND created_at < ? AND (? IS NULL OR station_id = ?) GROUP BY kind')
+    .all(from, to, stationFilter, stationFilter);
   const by = Object.fromEntries(rows.map((r) => [r.kind, { count: r.n, total: r.total }]));
   const get = (k) => by[k] ?? { count: 0, total: 0 };
   const integrity = checkIntegrity(ctx);
   const closings = db
     .prepare(
-      `SELECT sc.id, u.name AS cashier, sc.expected_cash, sc.counted_cash, sc.difference, sc.created_at
-         FROM shift_closings sc JOIN users u ON u.id = sc.cashier_id
-        WHERE sc.created_at >= ? AND sc.created_at < ? ORDER BY sc.id DESC`,
+      `SELECT sc.id, u.name AS cashier, s.name AS station, sc.expected_cash, sc.counted_cash, sc.difference, sc.created_at
+         FROM shift_closings sc JOIN users u ON u.id = sc.cashier_id LEFT JOIN stations s ON s.id = sc.station_id
+        WHERE sc.created_at >= ? AND sc.created_at < ? AND (? IS NULL OR sc.station_id = ?) ORDER BY sc.id DESC`,
     )
-    .all(from, to);
+    .all(from, to, stationFilter, stationFilter);
   const pendingAssisted = db.prepare("SELECT COUNT(*) AS n FROM topups WHERE mode = 'assisted' AND status = 'pending'").get().n;
   // Espèces encaissées en recharge depuis la dernière clôture de chaque caissier (état actuel, quel que soit le jour affiché).
   const openCash = db
     .prepare(
-      `SELECT u.name AS cashier, SUM(l.amount) AS amount, COUNT(*) AS n, MIN(l.created_at) AS since
-         FROM ledger l JOIN users u ON u.id = l.actor_id
+      `SELECT u.name AS cashier, s.name AS station, u.station_id AS station_id, SUM(l.amount) AS amount, COUNT(*) AS n, MIN(l.created_at) AS since
+         FROM ledger l JOIN users u ON u.id = l.actor_id LEFT JOIN stations s ON s.id = u.station_id
         WHERE l.kind = 'topup_cash'
           AND l.id > COALESCE((SELECT MAX(sc.up_to_ledger_id) FROM shift_closings sc WHERE sc.cashier_id = l.actor_id), 0)
+          AND (? IS NULL OR u.station_id = ?)
         GROUP BY l.actor_id ORDER BY since`,
     )
-    .all();
+    .all(stationFilter, stationFilter);
   return {
     day: new Date(from).toISOString().slice(0, 10),
     payments: { count: get('payment').count, total: -get('payment').total },

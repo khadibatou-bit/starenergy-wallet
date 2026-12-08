@@ -44,8 +44,9 @@ const NAV = [
 ];
 
 const ROLE = { admin: 'Administrateur', manager: 'Gérant', cashier: 'Caissier' };
-// L'administrateur consulte et gère les comptes du personnel ; il ne manipule ni argent ni portefeuilles : pas de pages « à confirmer » ni « paiements ».
-const MONEY_PAGES = new Set(['g/pending', 'g/payments']);
+// L'administrateur (« siège ») consulte tout en lecture seule sur l'argent : il voit les paiements de toutes les stations
+// (pas de bouton « Rembourser »), mais ne confirme pas les recharges — cela reste la décision du gérant de la station.
+const MONEY_PAGES = new Set(['g/pending']);
 
 function table(headers, rows, { numeric = [] } = {}) {
   return h('div', { class: 'scroll' }, h('table', { class: 'table' },
@@ -91,13 +92,26 @@ export function startDesk(root, { config, user, onLogout }) {
   function dashboardView() {
     const d = disposer();
     const day = h('input', { class: 'input', type: 'date', value: todayIso(), max: todayIso() });
+    // Pour l'administrateur (« siège »), une liste déroulante pour choisir une station ou « Toutes les stations ».
+    const stationSelect = h('select', { class: 'input' }, h('option', { value: '' }, 'Toutes les stations'));
+    if (!isManager) {
+      (async () => {
+        try {
+          const { items } = await api('GET', '/api/manager/stations');
+          for (const st of items.filter((s) => s.active)) {
+            stationSelect.appendChild(h('option', { value: String(st.id) }, `${st.name} (${st.code})`));
+          }
+        } catch { /* le champ reste avec « Toutes les stations » */ }
+      })();
+    }
     const out = h('div', { class: 'stack stack--lg' });
 
     const line = (label, value, cls = '') => h('div', { class: `tape__line ${cls}`.trim() }, h('span', {}, label), h('i', { class: 'tape__dots' }), h('b', {}, value));
 
     async function load() {
       let s;
-      try { s = await api('GET', `/api/manager/summary?day=${encodeURIComponent(day.value || todayIso())}`); } catch (e) { fill(out, banner('bad', e.message)); return; }
+      const stationId = !isManager && stationSelect.value ? `&stationId=${encodeURIComponent(stationSelect.value)}` : '';
+      try { s = await api('GET', `/api/manager/summary?day=${encodeURIComponent(day.value || todayIso())}${stationId}`); } catch (e) { fill(out, banner('bad', e.message)); return; }
       const t = s.topups;
       fill(out,
         s.integrity.ok
@@ -126,22 +140,44 @@ export function startDesk(root, { config, user, onLogout }) {
           ? h('section', { class: 'stack' },
             h('h3', {}, 'Espèces encaissées, pas encore clôturées'),
             banner('warn', 'Espèces encaissées en recharge depuis la dernière clôture de chaque caissier, quel que soit le jour affiché. Une ligne qui reste d’un jour à l’autre signale une caisse jamais clôturée.'),
-            table(['Caissier', 'Espèces à compter', 'Recharges', 'Depuis'], s.openCash.map((o) =>
-              h('tr', {}, h('td', {}, o.cashier), h('td', { class: 'num' }, fmt(o.amount)), h('td', { class: 'num' }, fmt(o.n)), h('td', { class: 'nowrap' }, fmtDateTime(o.since)))), { numeric: [1, 2] }))
+            table(
+              isManager ? ['Caissier', 'Espèces à compter', 'Recharges', 'Depuis'] : ['Station', 'Caissier', 'Espèces à compter', 'Recharges', 'Depuis'],
+              s.openCash.map((o) => h('tr', {},
+                isManager ? null : h('td', {}, o.station ?? '—'),
+                h('td', {}, o.cashier),
+                h('td', { class: 'num' }, fmt(o.amount)),
+                h('td', { class: 'num' }, fmt(o.n)),
+                h('td', { class: 'nowrap' }, fmtDateTime(o.since)))),
+              { numeric: isManager ? [1, 2] : [2, 3] }))
           : null,
         h('section', { class: 'stack' },
           h('h3', {}, 'Clôtures de caisse'),
           s.closings.length
-            ? table(['Caissier', 'Attendu', 'Compté', 'Écart', 'Heure'], s.closings.map((c) =>
-              h('tr', { class: c.difference !== 0 ? 'alert' : '' },
-                h('td', {}, c.cashier), h('td', { class: 'num' }, fmt(c.expected_cash)), h('td', { class: 'num' }, fmt(c.counted_cash)),
-                h('td', { class: 'num' }, c.difference === 0 ? '0' : `${c.difference > 0 ? '+' : '−'}${fmt(Math.abs(c.difference))}`), h('td', {}, fmtTime(c.created_at)))), { numeric: [1, 2, 3] })
+            ? table(
+              isManager ? ['Caissier', 'Attendu', 'Compté', 'Écart', 'Heure'] : ['Station', 'Caissier', 'Attendu', 'Compté', 'Écart', 'Heure'],
+              s.closings.map((c) => h('tr', { class: c.difference !== 0 ? 'alert' : '' },
+                isManager ? null : h('td', {}, c.station ?? '—'),
+                h('td', {}, c.cashier),
+                h('td', { class: 'num' }, fmt(c.expected_cash)),
+                h('td', { class: 'num' }, fmt(c.counted_cash)),
+                h('td', { class: 'num' }, c.difference === 0 ? '0' : `${c.difference > 0 ? '+' : '−'}${fmt(Math.abs(c.difference))}`),
+                h('td', {}, fmtTime(c.created_at)))),
+              { numeric: isManager ? [1, 2, 3] : [2, 3, 4] })
             : h('p', { class: 'muted' }, 'Aucune clôture ce jour-là.')));
     }
     day.addEventListener('change', load);
+    stationSelect.addEventListener('change', load);
     load();
     d.every(() => { if (!document.hidden && day.value === todayIso()) load(); }, 30000);
-    return { el: h('div', { class: 'stack stack--lg' }, h('h2', {}, 'Tableau de bord'), field('Jour', day), out), dispose: () => d.run() };
+    return {
+      el: h('div', { class: 'stack stack--lg' },
+        h('h2', {}, isManager ? 'Tableau de bord' : 'Tableau de bord — siège'),
+        h('div', { class: 'stack', style: { gridTemplateColumns: isManager ? '1fr' : '1fr 1fr', display: 'grid' } },
+          field('Jour', day),
+          isManager ? null : field('Station', stationSelect)),
+        out),
+      dispose: () => d.run(),
+    };
   }
 
   // ---------------------------------------------------------------- clients
@@ -192,10 +228,79 @@ export function startDesk(root, { config, user, onLogout }) {
                 openSheet({ title: `Code pour ${r.name}`, content: h('div', { class: 'stack' }, codeLcd(r.activationCode), banner('warn', 'Ce code ne sera plus affiché. Il est valable 72 heures.')) });
               } catch (e) { showError(e); }
             },
-          }) : null)));
+          }) : null,
+          button('Cartes', { variant: 'ghost', small: true, onClick: () => openCardsSheet(c) }))));
     }
     q.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 350); });
     return { el: h('div', { class: 'stack stack--lg' }, h('h2', {}, 'Clients'), field('Rechercher un client', q), out), dispose: () => clearTimeout(timer) };
+  }
+
+  // ---------------------------------------------------------------- cartes carburant (émission et gestion de perte)
+  // Le gérant émet une carte à un client qui en veut une ; il peut aussi la déclarer perdue. L'administrateur consulte
+  // la liste. La carte physique est imprimée côté entreprise à partir du numéro et du payload QR affichés ici.
+  async function openCardsSheet(c) {
+    const body = h('div', { class: 'stack' }, h('p', { class: 'muted small' }, 'Chargement…'));
+    const sheet = openSheet({ title: `Cartes de ${c.name}`, content: body });
+    async function refresh() {
+      try {
+        const { items } = await api('GET', `/api/manager/customers/${c.id}/cards`);
+        fill(body,
+          h('p', { class: 'lead' }, `Cartes carburant physiques de ${c.name}.`),
+          items.length === 0 ? h('p', { class: 'muted' }, 'Aucune carte émise.')
+            : h('ul', { class: 'list' }, ...items.map((card) => h('li', { class: 'row' },
+              h('div', { class: 'row__main' },
+                h('div', { class: 'row__title' }, card.numberPretty),
+                h('div', { class: 'row__sub' },
+                  card.status === 'active' ? pill('Active', 'ok')
+                  : card.status === 'lost' ? pill('Perdue', 'bad')
+                  : pill('Remplacée', 'muted'),
+                  ' · émise le ', fmtDateTime(card.issuedAt))),
+              h('div', { class: 'row__side' },
+                card.status === 'active' && isManager
+                  ? button('Déclarer perdue', { variant: 'ghost', small: true, onClick: async () => {
+                    const ok = await confirmSheet({ title: 'Déclarer la carte perdue', message: `La carte n° ${card.numberPretty} ne pourra plus servir, même si quelqu’un la trouve. ${c.name} pourra en recevoir une neuve.`, confirmLabel: 'Déclarer perdue', danger: true });
+                    if (!ok) return;
+                    try { await api('POST', `/api/manager/cards/${card.id}/lost`, {}); toast('Carte signalée perdue.', 'ok'); refresh(); } catch (e) { showError(e); }
+                  } }) : null)))),
+          isManager ? button('Émettre une carte neuve', {
+            variant: 'primary', block: true, iconName: 'gift',
+            onClick: async () => {
+              try {
+                const r = await api('POST', `/api/manager/customers/${c.id}/cards`, {});
+                showCardIssued(r.card);
+              } catch (e) { showError(e); }
+              refresh();
+            },
+          }) : null,
+          h('p', { class: 'hint' }, 'Un client peut avoir jusqu’à 3 cartes actives (voiture, moto, conjoint...). La carte sert à payer plus vite à la caisse ; le code secret du client reste demandé à chaque paiement.'));
+      } catch (e) { fill(body, banner('bad', e.message)); }
+    }
+    refresh();
+    return sheet;
+  }
+
+  // Après émission : affiche le numéro imprimable et la charge utile du QR, à transmettre à l'imprimeur de cartes.
+  // Le payload n'est MONTRÉ QU'UNE FOIS : impossible à récupérer plus tard (le serveur n'en garde que le hachage).
+  function showCardIssued(card) {
+    openSheet({
+      title: 'Carte émise',
+      content: h('div', { class: 'stack' },
+        h('p', { class: 'lead' }, `Carte pour ${card.customer}.`),
+        h('p', {}, 'Numéro à imprimer sur la carte :'),
+        codeLcd(card.number),
+        h('p', {}, 'Charge à encoder dans le QR code (à donner à l’imprimeur) :'),
+        h('pre', { class: 'tape', style: { fontSize: '14px', wordBreak: 'break-all', whiteSpace: 'pre-wrap' } }, card.qrPayload),
+        banner('warn',
+          h('p', {}, 'Cette charge ne sera plus jamais affichée. Copiez-la maintenant.'),
+          h('p', {}, 'Elle doit rester confidentielle entre vous, l’imprimeur et le client.')),
+        button('Copier la charge', {
+          variant: 'ghost', block: true,
+          onClick: async () => {
+            try { await navigator.clipboard.writeText(card.qrPayload); toast('Copié.', 'ok'); }
+            catch { toast('Copie impossible, notez-la à la main.', 'bad'); }
+          },
+        })),
+    });
   }
 
   // ---------------------------------------------------------------- signalements des clients
@@ -449,15 +554,34 @@ export function startDesk(root, { config, user, onLogout }) {
     }
 
     // Le code est montré une seule fois, à la personne qui le remet en main propre. Le mot de passe, lui, n'est jamais connu de personne d'autre.
+    // Deux raccourcis sont proposés : un lien à partager par WhatsApp (ou autre), et une copie dans le presse-papiers.
+    // Le lien embarque le numéro et le code : la personne tombe directement sur l'écran « Choisir mon mot de passe ».
     function activationSheet(r, title) {
+      const base = location.origin + location.pathname;
+      // Même format que celui que l'écran de connexion reconnaît automatiquement (readActivationFromHash).
+      const link = `${base}#/activate-staff?phone=${encodeURIComponent(r.phone)}&code=${r.activationCode}`;
+      const wa = `https://wa.me/?text=${encodeURIComponent(
+        `Votre compte Star Energy Wallet est prêt.\n`
+        + `Ouvrez ce lien puis choisissez votre mot de passe : ${link}\n\n`
+        + `(Valable 72 heures, un seul usage. Code : ${r.activationCode.replace(/(\d{4})(\d{4})/, '$1 $2')} — à ne communiquer à personne.)`,
+      )}`;
       openSheet({
         title,
         content: h('div', { class: 'stack' },
-          h('p', { class: 'lead' }, `Remettez ce code en main propre à ${r.name}. Cette personne choisira elle-même son mot de passe : vous ne le connaîtrez jamais.`),
+          h('p', { class: 'lead' }, `Transmettez ce code à ${r.name}. Cette personne choisira elle-même son mot de passe : vous ne le connaîtrez jamais.`),
           codeLcd(r.activationCode),
+          h('div', { class: 'stack' },
+            h('a', { class: 'btn btn--primary btn--block', href: wa, target: '_blank', rel: 'noopener noreferrer' }, icon('phone'), h('span', {}, 'Envoyer par WhatsApp')),
+            button('Copier le lien', {
+              variant: 'ghost', block: true,
+              onClick: async () => {
+                try { await navigator.clipboard.writeText(link); toast('Lien copié.', 'ok'); }
+                catch { toast('Copie impossible, notez le code à la main.', 'bad'); }
+              },
+            })),
           banner('warn',
             h('p', {}, `Ce code ne sera plus affiché. Il sert une seule fois et reste valable jusqu’au ${fmtDateTime(r.activationExpires)}.`),
-            h('p', {}, `Sur l’écran de connexion : onglet « Personnel », puis « Activer mon compte ». Numéro de téléphone : ${r.phone}.`))),
+            h('p', {}, `Numéro de téléphone : ${r.phone}.`))),
       });
     }
 
@@ -592,7 +716,9 @@ export function startDesk(root, { config, user, onLogout }) {
     container: view,
     routes: {
       'g/dashboard': dashboardView,
-      ...(isManager ? { 'g/pending': pendingView, 'g/payments': () => paymentsView({ canPickDay: true }) } : {}),
+      ...(isManager
+        ? { 'g/pending': pendingView, 'g/payments': () => paymentsView({ canPickDay: true }) }
+        : { 'g/payments': () => paymentsView({ canPickDay: true, endpoint: '/api/manager/payments', showStation: true }) }),
       'g/customers': customersView,
       'g/reports': reportsView,
       'g/rewards': rewardsView,

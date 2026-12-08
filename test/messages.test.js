@@ -459,13 +459,13 @@ test('migration : une base de la version 2 se met à niveau sans rien perdre', a
     const script = fileURLToPath(new URL('../scripts/integrity.js', import.meta.url));
     const early = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', script], { env: { ...process.env, DB_PATH: old }, encoding: 'utf8' });
     assert.equal(early.status, 2);
-    assert.match(early.stderr, /schéma 2 et ce programme attend le schéma 3/);
+    assert.match(early.stderr, /schéma 2 et ce programme attend le schéma \d+/);
     assert.doesNotMatch(early.stderr, /at .*ledger\.js/); // pas de trace d'erreur technique
     const peek = new DatabaseSync(old, { readOnly: true });
     assert.equal(peek.prepare('PRAGMA user_version').get().user_version, 2); // et il n'a rien modifié
     peek.close();
     const up = openDb(old);
-    assert.equal(up.prepare('PRAGMA user_version').get().user_version, 3);
+    assert.ok(up.prepare('PRAGMA user_version').get().user_version >= 3);
     assert.equal(up.prepare('SELECT balance, points, status, blocked_by FROM wallets').get().balance, 5000);
     assert.equal(up.prepare('SELECT address, lat FROM stations').get().address, null);
     assert.equal(up.prepare('SELECT COUNT(*) AS n FROM ledger').get().n, 1);

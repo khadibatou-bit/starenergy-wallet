@@ -284,6 +284,45 @@ WHEN OLD.status <> 'open' OR NEW.id <> OLD.id OR NEW.user_id <> OLD.user_id OR N
   OR COALESCE(NEW.ledger_id, 0) <> COALESCE(OLD.ledger_id, 0) OR NEW.message <> OLD.message OR NEW.created_at <> OLD.created_at
 BEGIN SELECT RAISE(ABORT, 'signalement protégé : modification interdite'); END;
 `,
+
+// --------------------------------------------------------------------------------- migration 4 (version 3.5)
+// Cartes carburant : un client peut recevoir une (ou plusieurs) carte(s) physique(s). La carte sert à identifier le
+// client au comptoir (plus rapide que de taper le code à 8 chiffres) ; elle ne remplace pas le code secret, qui reste
+// toujours demandé pour valider le paiement sur le téléphone du client.
+//
+// La carte stocke un numéro imprimé (12 chiffres, visible pour la ou le titulaire et le caissier) et le HACHAGE d'un
+// jeton aléatoire caché (encodé dans le QR code à l'impression) : même si quelqu'un s'empare du fichier de la base, il
+// ne peut pas fabriquer une carte valide à partir de ses lignes. Le QR encode « <numéro>:<jeton clair> ».
+//
+// États : active (utilisable), lost (perdue, signalée), replaced (remplacée par une carte neuve). Une carte perdue ou
+// remplacée ne sert plus jamais (déclencheur : état figé). Jamais supprimée (déclencheur : suppression interdite).
+`
+CREATE TABLE cards (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  number TEXT NOT NULL UNIQUE,         -- 12 chiffres imprimés sur la carte (le client le lit pour vous)
+  token_hash TEXT NOT NULL UNIQUE,     -- hachage SHA-256 du jeton caché dans le QR (jamais stocké en clair)
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','lost','replaced')),
+  issued_at INTEGER NOT NULL,
+  issued_by INTEGER REFERENCES users(id),
+  retired_at INTEGER,
+  retired_by INTEGER REFERENCES users(id),
+  retired_reason TEXT,
+  replaced_by INTEGER REFERENCES cards(id)
+);
+CREATE INDEX idx_cards_user ON cards(user_id, status);
+
+-- Une carte ne se supprime jamais (trace commerciale et sécurité).
+CREATE TRIGGER cards_no_delete BEFORE DELETE ON cards
+BEGIN SELECT RAISE(ABORT, 'carte protégée : suppression interdite'); END;
+
+-- Seul l'état (active → lost ou replaced) et ses champs de retrait peuvent évoluer, une seule fois.
+CREATE TRIGGER cards_frozen BEFORE UPDATE ON cards
+WHEN OLD.status <> 'active'
+  OR NEW.id <> OLD.id OR NEW.user_id <> OLD.user_id OR NEW.number <> OLD.number OR NEW.token_hash <> OLD.token_hash
+  OR NEW.issued_at <> OLD.issued_at OR COALESCE(NEW.issued_by, 0) <> COALESCE(OLD.issued_by, 0)
+BEGIN SELECT RAISE(ABORT, 'carte protégée : modification interdite'); END;
+`,
 ];
 
 // Version du schéma que ce programme sait lire (= nombre de migrations).

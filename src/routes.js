@@ -5,11 +5,12 @@ import {
   cancelVoucher, createReward, customerRewards, listRewardsAdmin, listVouchers, lookupVoucher, redeemReward, updateReward, useVoucher,
 } from './loyalty.js';
 import {
-  approvePaymentRequest, auditTail, cancelPaymentRequest, cashTopup, checkIntegrity, closeShift, createPayCode,
+  approvePaymentRequest, auditTail, cancelPaymentRequest, cashTopup, checkIntegrity, closeShift, createPayCode, createPaymentRequestByWallet,
   createPaymentRequest, customerHistory, daySummary, declinePaymentRequest, getPaymentRequestForCounter, ledgerCsv,
   listPayments, refundPayment, requestAmountFor, walletView,
 } from './ledger.js';
 import { answerReport, createReport, customerReports, listReports } from './reports.js';
+import { issueCard, listCardsForUser, lookupByCard, markCardLost, parseQrPayload } from './cards.js';
 import {
   confirmAssistedTopup, declareAssistedTopup, listCustomerTopups, listPendingAssisted, refreshWaveTopup,
   rejectAssistedTopup, startWaveTopup, topupOptions,
@@ -170,6 +171,10 @@ export function buildRoutes() {
 
   add('GET', '/api/customer/stations', cust, (c) => ({ items: listPublicStations(c.ctx) }));
 
+  // Cartes carburant — côté client : voir ses cartes, en déclarer une perdue.
+  add('GET', '/api/customer/cards', cust, (c) => ({ items: listCardsForUser(c.ctx, c.user.id) }));
+  add('POST', '/api/customer/cards/:id/lost', cust, (c) => markCardLost(c.ctx, c.user, { cardId: intParam(c.params.id), byCustomer: true, reason: c.body.reason }));
+
   // Fidélité : les points s'échangent contre un bon à présenter à la caisse (jamais contre de l'argent).
   add('GET', '/api/customer/rewards', cust, (c) => customerRewards(c.ctx, c.user));
   add('POST', '/api/customer/rewards/:id/redeem', cust, (c) => {
@@ -231,11 +236,36 @@ export function buildRoutes() {
   add('GET', '/api/cashier/vouchers/lookup', counter, (c) => voucherCall(c, () => lookupVoucher(c.ctx, c.query.get('code'))));
   add('POST', '/api/cashier/vouchers/use', counter, (c) => voucherCall(c, () => useVoucher(c.ctx, c.user, c.body.code, c.ip)));
 
+  // Cartes carburant — identification du client à la caisse. La caisse envoie le numéro imprimé OU le payload complet
+  // scanné dans le QR (« <numéro>:<jeton> »). Le serveur retrouve le client, puis crée une demande de paiement direct.
+  // Le client valide toujours avec son code secret sur son téléphone : la carte ne remplace jamais le code secret.
+  add('POST', '/api/cashier/cards/pay', counter, (c) => {
+    limit(c.limits.codeAttempts.peek(`u${c.user.id}`));
+    let number = c.body.number;
+    let token = c.body.token ?? null;
+    if (c.body.qr && !number) {
+      const p = parseQrPayload(c.body.qr);
+      if (!p) throw new HttpError(400, 'bad_qr', 'Ce QR code n’est pas une carte Star Energy Wallet valide.');
+      number = p.number; token = p.token;
+    }
+    try {
+      const card = lookupByCard(c.ctx, { number, token });
+      c.status = 201;
+      const w = c.ctx.db.prepare('SELECT id FROM wallets WHERE user_id = ?').get(card.user.id);
+      if (!w) throw new HttpError(404, 'no_wallet', 'Portefeuille introuvable');
+      const req = createPaymentRequestByWallet(c.ctx, c.user, { walletId: w.id, amount: c.body.amount, key: c.body.key });
+      return { request: req, card: { number: card.numberPretty, customer: card.user.name } };
+    } catch (e) {
+      if (e.code === 'no_card' || e.code === 'bad_number' || e.code === 'bad_token') c.limits.codeAttempts.hit(`u${c.user.id}`);
+      throw e;
+    }
+  });
+
   add('GET', '/api/cashier/payment-requests/:id', staff, (c) => getPaymentRequestForCounter(c.ctx, c.user, c.params.id));
   add('POST', '/api/cashier/payment-requests/:id/cancel', staff, (c) => cancelPaymentRequest(c.ctx, c.user, c.params.id));
 
   add('GET', '/api/staff/payments', staff, (c) => ({
-    items: listPayments(c.ctx, c.user, { dayMs: parseDay(c.query.get('day')) ?? undefined }),
+    items: listPayments(c.ctx, c.user, { dayMs: parseDay(c.query.get('day')) ?? undefined, stationId: c.query.get('stationId') }),
   }));
 
   add('POST', '/api/staff/refunds', staff, (c) =>
@@ -251,7 +281,11 @@ export function buildRoutes() {
   // ------------------------------------------------------------ gérant / administrateur
   const read = { roles: BACKOFFICE };
 
-  add('GET', '/api/manager/summary', read, (c) => daySummary(c.ctx, { dayMs: parseDay(c.query.get('day')) ?? undefined }));
+  add('GET', '/api/manager/summary', read, (c) => daySummary(c.ctx, c.user, { dayMs: parseDay(c.query.get('day')) ?? undefined, stationId: c.query.get('stationId') }));
+  // Vue en lecture seule pour l'administrateur (« siège ») : la liste des paiements sans possibilité de rembourser.
+  add('GET', '/api/manager/payments', read, (c) => ({
+    items: listPayments(c.ctx, c.user, { dayMs: parseDay(c.query.get('day')) ?? undefined, stationId: c.query.get('stationId') }),
+  }));
   add('GET', '/api/manager/integrity', read, (c) => checkIntegrity(c.ctx));
   add('GET', '/api/manager/audit', read, (c) => ({ items: auditTail(c.ctx, c.query.get('limit')) }));
   add('GET', '/api/manager/customers', read, (c) => ({ items: searchCustomers(c.ctx, c.query.get('q')) }));
@@ -268,6 +302,15 @@ export function buildRoutes() {
   );
   // Bloquer ou débloquer un portefeuille : le gérant seulement (l'administrateur consulte, il ne touche pas aux clients).
   add('POST', '/api/manager/customers/:id/status', { roles: ['manager'] }, (c) => setWalletStatus(c.ctx, c.user, intParam(c.params.id), c.body.status, c.ip));
+
+  // Cartes carburant — côté gestion (émission et perte signalée par la station).
+  add('GET', '/api/manager/customers/:id/cards', read, (c) => ({ items: listCardsForUser(c.ctx, intParam(c.params.id)) }));
+  add('POST', '/api/manager/customers/:id/cards', { roles: ['manager'] }, (c) => {
+    const r = issueCard(c.ctx, c.user, { userId: intParam(c.params.id) });
+    c.status = 201;
+    return r;
+  });
+  add('POST', '/api/manager/cards/:id/lost', { roles: ['manager'] }, (c) => markCardLost(c.ctx, c.user, { cardId: intParam(c.params.id), byCustomer: false, reason: c.body.reason }));
 
   add('GET', '/api/manager/stations', read, (c) => ({ items: listStations(c.ctx) }));
   add('POST', '/api/manager/stations', { roles: ['admin'] }, (c) => {
@@ -300,7 +343,7 @@ export function buildRoutes() {
   add('GET', '/api/manager/reports', read, (c) => ({ items: listReports(c.ctx, { status: c.query.get('status') || undefined, limit: c.query.get('limit') ?? 100 }) }));
   add('POST', '/api/manager/reports/:id/answer', { roles: ['manager'] }, (c) => answerReport(c.ctx, c.user, intParam(c.params.id), c.body.response, c.ip));
 
-  add('GET', '/api/manager/staff', read, (c) => ({ items: listStaff(c.ctx) }));
+  add('GET', '/api/manager/staff', read, (c) => ({ items: listStaff(c.ctx, c.user, { stationId: c.query.get('stationId') }) }));
   add('POST', '/api/manager/staff', read, async (c) => {
     c.status = 201;
     return createStaff(c.ctx, c.user, {

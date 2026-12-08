@@ -95,22 +95,23 @@ export function pendingView() {
   };
 }
 
-export function paymentsView({ canPickDay = false } = {}) {
+export function paymentsView({ canPickDay = false, endpoint = '/api/staff/payments', showStation = false } = {}) {
   const list = h('ul', { class: 'list' });
   const empty = h('p', { class: 'muted hide' }, 'Aucun paiement ce jour-là.');
   const day = h('input', { class: 'input', type: 'date', value: todayIso(), max: todayIso() });
   async function load() {
     try {
-      const { items } = await api('GET', `/api/staff/payments?day=${encodeURIComponent(day.value || todayIso())}`);
+      const { items } = await api('GET', `${endpoint}?day=${encodeURIComponent(day.value || todayIso())}`);
       fill(list, ...items.map(row));
       empty.classList.toggle('hide', items.length > 0);
     } catch (e) { showError(e); }
   }
   function row(p) {
+    const where = showStation && p.station ? `${p.station} — ` : '';
     return h('li', { class: 'row row--actions' },
       h('div', { class: 'row__main' },
         h('div', { class: 'row__title' }, `${money(p.amount)}, ${p.customer}`),
-        h('div', { class: 'row__sub' }, `${fmtTime(p.at)}, encaissé par ${p.cashier ?? 'caisse'}`)),
+        h('div', { class: 'row__sub' }, `${where}${fmtTime(p.at)}, encaissé par ${p.cashier ?? 'caisse'}`)),
       p.refunded
         ? pill('Remboursé', 'muted')
         : p.canRefund
@@ -154,6 +155,7 @@ export function startCounter(root, { config, user, onLogout }) {
   const TITLES = {
     c: 'Caisse', 'c/charge': 'Encaisser', 'c/cash': 'Recharge en espèces', 'c/new': 'Nouveau client',
     'c/pending': 'À confirmer', 'c/payments': 'Paiements du jour', 'c/closing': 'Clôture de caisse', 'c/voucher': 'Bon de fidélité',
+    'c/card': 'Encaisser par carte',
   };
 
   function bar(key) {
@@ -186,6 +188,7 @@ export function startCounter(root, { config, user, onLogout }) {
       el: h('div', { class: 'stack stack--lg' },
         h('div', { class: 'tiles' },
           tile('#/c/charge', 'pump', 'Encaisser un client', null, 'tile--primary'),
+          tile('#/c/card', 'gift', 'Encaisser par carte'),
           tile('#/c/cash', 'cash', 'Recharger en espèces'),
           tile('#/c/voucher', 'gift', 'Bon de fidélité'),
           tile('#/c/new', 'userplus', 'Nouveau client'),
@@ -458,6 +461,84 @@ export function startCounter(root, { config, user, onLogout }) {
   }
 
   // ---------------------------------------------------------------- clôture
+  // ---------------------------------------------------------------- encaisser par carte carburant
+  // Le caissier tape le numéro imprimé sur la carte (12 chiffres) OU colle le payload complet lu dans le QR.
+  // Le serveur identifie le client, puis envoie une demande sur son téléphone. Le client valide avec son code secret.
+  function cardChargeView() {
+    const d = disposer();
+    const el = h('div', { class: 'stack stack--lg' });
+    let key = newKey();
+    const card = textInput({ placeholder: 'Numéro 12 chiffres, ou payload du QR', autocomplete: 'off', maxlength: 160 });
+    const picker = chips([2000, 5000, 10000, 20000], (v) => amount.set(v));
+    const amount = moneyInput({ placeholder: 'Montant en FCFA', onChange: (v) => { key = newKey(); highlightChips(picker, v); } });
+    const err = h('p', { class: 'error', role: 'alert' });
+
+    function renderForm() {
+      key = newKey(); card.value = ''; amount.set(0); err.textContent = '';
+      fill(el,
+        banner('info', 'Le client vous présente sa carte. Tapez son numéro à 12 chiffres, ou collez ce qu’a lu le scanner QR. Son code secret lui est redemandé sur son téléphone.'),
+        field('Numéro de la carte', card, 'Exemple : 1234 5678 9012'),
+        field('Montant à payer', amount.el, picker),
+        err,
+        button('Envoyer au client', {
+          variant: 'primary', block: true, iconName: 'send',
+          onClick: async () => {
+            err.textContent = '';
+            const raw = card.value.trim();
+            if (!raw) { err.textContent = 'Numéro de carte obligatoire.'; return; }
+            const amt = amount.get();
+            if (amt < 100) { err.textContent = 'Montant minimum : 100 FCFA.'; return; }
+            // Le serveur reconnaît soit un numéro 12 chiffres, soit « 12chiffres:jeton » : on envoie les deux cas.
+            const body = /^\d{12}$/.test(raw.replace(/\s/g, ''))
+              ? { number: raw.replace(/\s/g, ''), amount: amt, key }
+              : { qr: raw, amount: amt, key };
+            try {
+              const r = await api('POST', '/api/cashier/cards/pay', body);
+              waitForClient(r);
+            } catch (e) { err.textContent = e.message; }
+          },
+        }),
+        button('Retour', { variant: 'ghost', block: true, onClick: () => { location.hash = '#/c'; } }));
+      card.focus();
+    }
+
+    function waitForClient(r0) {
+      let req = r0.request;
+      const polled = h('div', { class: 'result result--wait' },
+        icon('clock', 48),
+        h('h2', {}, 'En attente du client'),
+        h('p', {}, `Carte de ${r0.card.customer} — n° ${r0.card.number}.`),
+        h('p', {}, `Le client voit sur son téléphone :`),
+        h('div', { class: 'big' }, `${fmt(req.amount)} FCFA`),
+        h('p', { class: 'muted' }, 'Il valide avec son code secret.'));
+      fill(el, polled, button('Annuler la demande', { variant: 'ghost', block: true, onClick: async () => {
+        try { await api('POST', `/api/cashier/payment-requests/${encodeURIComponent(req.id)}/cancel`, {}); } catch { /* déjà résolue */ }
+        renderForm();
+      } }));
+      const tick = async () => {
+        try {
+          const fresh = await api('GET', `/api/cashier/payment-requests/${encodeURIComponent(req.id)}`);
+          if (fresh.status === 'completed') {
+            fill(el, h('div', { class: 'result result--ok' }, icon('check', 60), h('h2', {}, 'Paiement reçu'), h('div', { class: 'big' }, `${fmt(req.amount)} FCFA`), h('p', { class: 'muted' }, `Client : ${r0.card.customer}`)),
+              button('Encaisser un autre client', { variant: 'primary', block: true, onClick: renderForm }),
+              button('Retour', { variant: 'ghost', block: true, onClick: () => { location.hash = '#/c'; } }));
+            return;
+          }
+          if (fresh.status === 'declined' || fresh.status === 'cancelled' || fresh.status === 'expired') {
+            fill(el, h('div', { class: 'result result--bad' }, icon('close', 48), h('h2', {}, { declined: 'Demande refusée par le client', cancelled: 'Demande annulée', expired: 'Demande expirée' }[fresh.status])),
+              button('Réessayer', { variant: 'primary', block: true, onClick: renderForm }));
+            return;
+          }
+        } catch { /* on réessaie */ }
+      };
+      d.every(tick, 1500);
+      tick();
+    }
+
+    renderForm();
+    return { el, dispose: () => d.run() };
+  }
+
   function closingView() {
     const el = h('div', { class: 'stack stack--lg' });
     const counted = moneyInput({ placeholder: 'Total compté en FCFA' });
@@ -492,6 +573,7 @@ export function startCounter(root, { config, user, onLogout }) {
     routes: {
       c: homeView, 'c/charge': chargeView, 'c/cash': cashView, 'c/voucher': voucherView, 'c/new': newCustomerView,
       'c/pending': pendingView, 'c/payments': () => paymentsView({ canPickDay: false }), 'c/closing': closingView,
+      'c/card': cardChargeView,
     },
     fallback: 'c',
     onRoute: (key) => fill(barHolder, bar(key)),

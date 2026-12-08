@@ -14,7 +14,7 @@ const TABS = [
   { id: 'account', label: 'Compte', icon: 'user' },
 ];
 // Pages qui ne sont pas dans la barre du bas : l'onglet « parent » reste surligné.
-const PARENT_TAB = { rewards: 'home', stations: 'home', reports: 'account' };
+const PARENT_TAB = { rewards: 'home', stations: 'home', reports: 'account', cards: 'account' };
 
 // Messages qui s'affichent en bandeau quand ils arrivent pendant que l'application est ouverte.
 // (Le paiement est déjà confirmé à l'écran par la fenêtre de succès.)
@@ -36,11 +36,19 @@ function describe(item) {
 function historyRow(item) {
   const { title, where } = describe(item);
   const sign = item.amount > 0 ? '+' : '−';
+  const pts = Number(item.points_delta) || 0;
+  // On montre les points gagnés (sur un paiement) ou rendus/repris (sur un remboursement),
+  // juste sous la date, en vert pour un gain et en rouge pour une reprise.
+  const ptsLine = pts !== 0
+    ? h('div', { class: `row__sub points-line ${pts > 0 ? 'points-line--in' : 'points-line--out'}` },
+        `${pts > 0 ? '+' : '−'}${Math.abs(pts)} point${Math.abs(pts) > 1 ? 's' : ''}`)
+    : null;
   return h('li', { class: 'row' },
     h('div', { class: 'row__main' }, h('div', { class: 'row__title' }, title), h('div', { class: 'row__sub' }, where)),
     h('div', { class: 'row__side' },
       h('div', { class: `amount${item.amount > 0 ? ' amount--in' : ''}` }, `${sign}${fmt(Math.abs(item.amount))}`),
-      h('div', { class: 'row__sub' }, fmtDateTime(item.created_at))));
+      h('div', { class: 'row__sub' }, fmtDateTime(item.created_at)),
+      ptsLine));
 }
 
 const TOPUP_STATUS = {
@@ -206,7 +214,12 @@ export function startCustomer(root, { config, user, onLogout }) {
       sheet.setTitle('Paiement accepté');
       sheet.setContent(h('div', { class: 'stack' },
         h('div', { class: 'result result--ok' }, icon('check'), h('h2', {}, `${money(r.amount)} payés`),
-          h('p', {}, r.pointsEarned ? `+${r.pointsEarned} points fidélité` : 'Merci !')),
+          r.pointsEarned
+            ? h('p', { class: 'points-badge' }, `+${r.pointsEarned} point${r.pointsEarned > 1 ? 's' : ''} de fidélité`)
+            : h('p', {}, 'Merci !'),
+          r.pointsEarned
+            ? h('p', { class: 'small muted' }, `Total : ${r.points} point${r.points > 1 ? 's' : ''} — à échanger dans « Mes récompenses »`)
+            : null),
         h('p', { class: 'center muted' }, 'Nouveau solde'),
         balance.el,
         button('Terminé', { variant: 'primary', block: true, onClick: () => sheet.close() })));
@@ -497,8 +510,46 @@ export function startCustomer(root, { config, user, onLogout }) {
             },
           })),
         h('a', { class: 'btn btn--ghost btn--block', href: '#/reports' }, icon('flag', 22), h('span', {}, 'Signaler un problème')),
+        h('a', { class: 'btn btn--ghost btn--block', href: '#/cards' }, icon('gift', 22), h('span', {}, 'Mes cartes carburant')),
         block.el,
         button('Me déconnecter', { variant: 'ghost', block: true, iconName: 'logout', onClick: () => onLogout() })),
+    };
+  }
+
+  // Section « Mes cartes » : le client voit ses cartes physiques et peut déclarer une perte (la carte devient
+  // inutilisable, même si quelqu’un la trouve). L’émission se fait côté station : pas d’auto-émission.
+  function cardsView() {
+    const d = disposer();
+    const out = h('div', { class: 'stack' });
+    async function load() {
+      try {
+        const { items } = await api('GET', '/api/customer/cards');
+        fill(out, items.length === 0
+          ? banner('info', h('p', {}, 'Vous n’avez pas encore de carte carburant. Rendez-vous à votre station pour en obtenir une — c’est facultatif et gratuit.'))
+          : h('ul', { class: 'list' }, ...items.map((card) => h('li', { class: 'row' },
+            h('div', { class: 'row__main' },
+              h('div', { class: 'row__title' }, card.numberPretty),
+              h('div', { class: 'row__sub' },
+                card.status === 'active' ? pill('Active', 'ok')
+                : card.status === 'lost' ? pill('Perdue', 'bad')
+                : pill('Remplacée', 'muted'),
+                ' · depuis ', fmtDateTime(card.issuedAt))),
+            h('div', { class: 'row__side' },
+              card.status === 'active'
+                ? button('Signaler perdue', { variant: 'ghost', small: true, onClick: async () => {
+                  try { await api('POST', `/api/customer/cards/${card.id}/lost`, {}); toast('Carte signalée perdue. Elle ne sert plus.', 'ok'); } catch (e) { showError(e); }
+                  load();
+                } }) : null)))));
+      } catch (e) { fill(out, banner('bad', e.message)); }
+    }
+    load();
+    return {
+      el: h('div', { class: 'stack stack--lg' },
+        h('h2', {}, 'Mes cartes carburant'),
+        h('p', { class: 'muted' }, 'Une carte sert à payer plus vite : vous la présentez au caissier, et votre téléphone vous demande seulement votre code secret pour valider le paiement.'),
+        out,
+        h('p', { class: 'hint' }, 'Carte perdue ? Signalez-la ici tout de suite : elle ne servira plus, même retrouvée. Le gérant pourra vous en imprimer une neuve à votre prochain passage.')),
+      dispose: () => d.run(),
     };
   }
 
@@ -521,7 +572,7 @@ export function startCustomer(root, { config, user, onLogout }) {
     container: view,
     routes: {
       home: homeView, recharge: rechargeView, history: historyView, account: accountView,
-      messages: () => messagesView({ store }), stations: stationsView,
+      messages: () => messagesView({ store }), stations: stationsView, cards: cardsView,
       rewards: () => rewardsView({ store, config, quiet: () => { quietUntil = Date.now() + 10_000; } }),
       reports: () => reportsView({ store }),
     },
