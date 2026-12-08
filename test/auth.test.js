@@ -4,7 +4,7 @@ import {
   LOCK_MS, MAX_FAILED, activateCustomer, changeSecret, confirmSecret, createSession, destroySession, hashSecret, login,
   userFromToken, validatePassword, validatePin, verifySecret,
 } from '../src/auth.js';
-import { createCustomer, createStaff, lookupCustomer, resetCustomerAccess, searchCustomers, setStaffActive } from '../src/users.js';
+import { createCustomer, createStaff, lookupCustomer, registerCustomer, resetCustomerAccess, searchCustomers, setStaffActive } from '../src/users.js';
 import { normalizePhone, parseAmount } from '../src/util.js';
 import { newCustomer, world } from './helpers.js';
 
@@ -207,6 +207,27 @@ test('un compte ne peut pas désactiver le sien ; le gérant ne touche pas aux g
   const w = await world();
   await assert.rejects(async () => setStaffActive(w.ctx, w.manager, w.manager.id, false), (e) => e.code === 'self');
   await assert.rejects(async () => setStaffActive(w.ctx, w.manager, w.admin.id, false), (e) => e.code === 'forbidden');
+});
+
+test('inscription libre : le client crée son compte lui-même, se connecte tout de suite, numéro déjà pris refusé', async () => {
+  const w = await world();
+  const r = await registerCustomer(w.ctx, { phone: '77 300 00 10', name: 'Astou Sall', pin: '482915', ip: '10.0.0.1', ua: 'test' });
+  assert.equal(r.user.role, 'customer');
+  assert.equal(r.user.phone, '+221773000010');
+  assert.equal(r.user.name, 'Astou Sall');
+  assert.ok(r.session.token);
+  // le même numéro ne peut pas être inscrit deux fois
+  await rejects(registerCustomer(w.ctx, { phone: '+221773000010', name: 'Autre', pin: '739104' }), 'phone_exists');
+  // un code secret trop simple est refusé
+  await rejects(registerCustomer(w.ctx, { phone: '+221773000011', name: 'Faible', pin: '111111' }), 'weak_pin');
+  // le nom est obligatoire
+  await rejects(registerCustomer(w.ctx, { phone: '+221773000012', name: '', pin: '482915' }), 'bad_name');
+  // le portefeuille est créé, actif, à zéro
+  const wallet = w.ctx.db.prepare('SELECT balance, points, status FROM wallets WHERE user_id = ?').get(r.user.id);
+  assert.deepEqual({ ...wallet }, { balance: 0, points: 0, status: 'active' });
+  // la connexion fonctionne avec le même code secret
+  const relog = await login(w.ctx, { phone: '+221773000010', secret: '482915' });
+  assert.equal(relog.user.id, r.user.id);
 });
 
 test('recherche et consultation de clients : minimum d’informations au comptoir', async () => {

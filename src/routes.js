@@ -15,7 +15,7 @@ import {
   rejectAssistedTopup, startWaveTopup, topupOptions,
 } from './topups.js';
 import {
-  blockOwnWallet, createCustomer, createStaff, createStation, getUser, listPublicStations, listStaff, listStations,
+  blockOwnWallet, createCustomer, createStaff, createStation, getUser, listPublicStations, listStaff, listStations, registerCustomer,
   lookupCustomer, resetCustomerAccess, resetStaffAccess, searchCustomers, setStaffActive, setWalletStatus, updateStation,
 } from './users.js';
 import { DAY_MS, HttpError, parseDay } from './util.js';
@@ -70,6 +70,16 @@ export function buildRoutes() {
     limit(c.limits.loginIp.hit(c.ip));
     const { user, session } = await activateCustomer(c.ctx, { phone: c.body.phone, code: c.body.code, pin: c.body.pin, ip: c.ip, ua: c.ua });
     c.setSession(session);
+    return { user };
+  });
+
+  // Inscription libre d'un client : il crée lui-même son compte depuis l'écran de connexion. Freiné par IP pour empêcher
+  // la création de comptes en série (bot). Après succès, la session est ouverte automatiquement.
+  add('POST', '/api/register', { auth: false }, async (c) => {
+    limit(c.limits.register.hit(c.ip));
+    const { user, session } = await registerCustomer(c.ctx, { phone: c.body.phone, name: c.body.name, pin: c.body.pin, ip: c.ip, ua: c.ua });
+    c.setSession(session);
+    c.status = 201;
     return { user };
   });
 

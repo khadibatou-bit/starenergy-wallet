@@ -4,7 +4,7 @@ import { audit } from './audit.js';
 import { notify } from './notify.js';
 import { HttpError, cleanName, cleanText, dayStart, isPrivileged, maskPhone, normalizePhone } from './util.js';
 import {
-  clearAttemptsFor, confirmSecret, destroyOtherSessions, destroyUserSessions, hashSecret, randomActivationCode, validatePassword,
+  clearAttemptsFor, confirmSecret, createSession, destroyOtherSessions, destroyUserSessions, hashSecret, randomActivationCode, validatePassword, validatePin,
 } from './auth.js';
 
 function isUniqueError(e) {
@@ -78,6 +78,35 @@ export function updateStation(ctx, actor, id, { name, ...profile }) {
   if (r.changes !== 1) throw new HttpError(404, 'no_station', 'Station introuvable');
   audit(ctx, { actorId: actor.id, action: 'station_updated', target: String(id) });
   return { id, name: n, ...p };
+}
+
+// Inscription libre : le client crée lui-même son compte depuis l'écran de connexion. Il saisit son numéro, son nom et
+// un code secret à 6 chiffres. Aucun caissier n'est impliqué. À la différence d'un compte créé au comptoir, il n'y a pas
+// de vérification d'identité : l'adoption est libre, la confiance s'acquiert à l'usage (le solde ne sert que dans les
+// stations de l'entreprise, aucun transfert à un tiers n'est possible).
+export async function registerCustomer(ctx, { phone, name, pin, ip, ua }) {
+  const p = normalizePhone(phone);
+  const n = cleanName(name);
+  validatePin(pin); // mêmes règles que pour l'activation : 6 chiffres, pas de suite simple
+  const hash = await hashSecret(pin);
+  const now = ctx.now();
+  return tx(ctx.db, () => {
+    if (ctx.db.prepare('SELECT 1 FROM users WHERE phone = ?').get(p)) {
+      throw new HttpError(409, 'phone_exists', 'Ce numéro a déjà un compte. Connectez-vous. Si vous avez oublié votre code secret, présentez-vous à la station avec une pièce d’identité.');
+    }
+    const u = ctx.db
+      .prepare(
+        `INSERT INTO users (role, phone, name, secret_hash, created_at, created_by)
+         VALUES ('customer', ?, ?, ?, ?, NULL)`,
+      )
+      .run(p, n, hash, now);
+    const userId = Number(u.lastInsertRowid);
+    ctx.db.prepare('INSERT INTO wallets (user_id, created_at) VALUES (?, ?)').run(userId, now);
+    audit(ctx, { actorId: userId, action: 'customer_self_registered', target: String(userId), ip });
+    const fresh = ctx.db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    const session = createSession(ctx, fresh, { ip, ua });
+    return { user: { id: userId, role: 'customer', phone: p, name: n, station_id: null }, session };
+  });
 }
 
 // Le caissier crée le compte du client au comptoir et lui remet un code d'activation (8 chiffres, 72 h).

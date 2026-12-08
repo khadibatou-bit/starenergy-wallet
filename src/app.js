@@ -95,6 +95,7 @@ export function createApp(ctx) {
     redeem: new RateLimiter({ windowMs: 3_600_000, max: 10, now }),
     voucherAttempts: new RateLimiter({ windowMs: 60_000, max: 5, now }),
     reportCreate: new RateLimiter({ windowMs: 3_600_000, max: 6, now }),
+    register: new RateLimiter({ windowMs: 3_600_000, max: 5, now }),
     webhook: new RateLimiter({ windowMs: 60_000, max: 300, now }),
     webhookRejected: new RateLimiter({ windowMs: 3_600_000, max: 20, now }),
   });

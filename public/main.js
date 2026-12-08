@@ -62,10 +62,13 @@ function showLogin(notice, startMode = 'client') {
       switcher,
       form,
       h('div', { class: 'stack' },
-        button('Activer mon compte', { variant: 'ghost', block: true, onClick: () => showActivation(mode) }),
+        mode === 'client'
+          ? button('Créer mon compte', { variant: 'ghost', block: true, onClick: () => showRegister() })
+          : button('Activer mon compte', { variant: 'ghost', block: true, onClick: () => showActivation('staff') }),
         h('p', { class: 'hint' }, mode === 'client'
-          ? 'Première connexion ? Demandez au caissier de la station de créer votre compte : il vous remettra un code d’activation.'
-          : 'Première connexion, ou mot de passe oublié ? Le gérant ou l’administrateur vous remet un code d’activation.'))));
+          ? 'Pas encore de compte ? Créez-le vous-même en quelques secondes. Si un caissier vous a remis un code d’activation, touchez plutôt ici :'
+          : 'Première connexion, ou mot de passe oublié ? Le gérant ou l’administrateur vous remet un code d’activation.'),
+        mode === 'client' ? button('J’ai un code d’activation', { variant: 'ghost', block: true, small: true, onClick: () => showActivation('client') }) : null)));
     phone.focus();
   }
   render();
@@ -113,6 +116,41 @@ function showActivation(kind = 'client') {
       error,
       h('button', { type: 'submit', class: 'btn btn--primary btn--block' }, h('span', {}, 'Activer mon compte')),
       button('Retour à la connexion', { variant: 'ghost', block: true, onClick: () => showLogin(undefined, kind) }))));
+  phone.focus();
+}
+
+// Inscription libre d'un client : phone + nom + code secret à 6 chiffres. Après succès, la session est ouverte et
+// l'écran du client s'affiche. Le serveur refuse si le numéro a déjà un compte.
+function showRegister() {
+  const phone = textInput({ type: 'tel', inputmode: 'tel', autocomplete: 'tel', placeholder: '77 123 45 67' });
+  const name = textInput({ type: 'text', autocomplete: 'name', placeholder: 'Votre nom complet' });
+  const pin = textInput({ type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: 6, placeholder: '6 chiffres' });
+  const pin2 = textInput({ type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: 6, placeholder: '6 chiffres' });
+  const error = h('p', { class: 'error', role: 'alert' });
+  const submit = async (e) => {
+    e.preventDefault();
+    error.textContent = '';
+    if (pin.value !== pin2.value) { error.textContent = 'Les deux codes secrets ne sont pas identiques.'; return; }
+    try {
+      const r = await api('POST', '/api/register', { phone: phone.value, name: name.value, pin: pin.value });
+      toast('Compte créé. Bienvenue !', 'ok');
+      start(r.user);
+    } catch (err) {
+      error.textContent = err.message;
+    }
+  };
+  fill(root, h('main', { class: 'login' },
+    plateIdle(config.brand),
+    h('h1', {}, 'Créer mon compte'),
+    h('p', { class: 'lead' }, 'Votre portefeuille est gratuit. Il sert à payer le carburant dans nos stations : votre solde ne peut pas être envoyé à une autre personne.'),
+    h('form', { class: 'stack', onSubmit: submit, novalidate: true },
+      field('Numéro de téléphone', phone, 'C’est aussi votre identifiant pour vous connecter.'),
+      field('Votre nom', name),
+      field('Choisissez un code secret', pin, '6 chiffres, pas de suite simple comme 123456. Ne le communiquez à personne.'),
+      field('Confirmez le code secret', pin2),
+      error,
+      h('button', { type: 'submit', class: 'btn btn--primary btn--block' }, h('span', {}, 'Créer mon compte')),
+      button('Retour à la connexion', { variant: 'ghost', block: true, onClick: () => showLogin() }))));
   phone.focus();
 }
 

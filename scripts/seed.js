@@ -4,6 +4,9 @@
 //   npm run seed -- --reset-access=77XXXXXXX   (secours : l'administrateur a perdu son accès → nouveau code d'activation)
 //   npm run seed -- --new-pepper --confirm=REINITIALISER   (secours : PIN_PEPPER perdu ou exposé → TOUS les accès sont remis à zéro)
 //   npm run seed -- --demo        (données FICTIVES pour essayer l'application, jamais en production)
+//   npm run seed -- --bootstrap   (démarrage de production : lit MY_ADMIN_PHONE / MY_ADMIN_NAME / MY_ADMIN_PASSWORD
+//                                  et STATION_NAME / STATION_CODE pour créer l'administrateur et la première station,
+//                                  idempotent : ne fait rien si un administrateur existe déjà)
 //
 // Pour un vrai compte, personne ne choisit le mot de passe d'un autre : le script affiche UN code d'activation (8 chiffres,
 // valable 72 h) et la personne choisit elle-même son mot de passe dans l'application. Même vous, qui lancez ce script,
@@ -116,6 +119,33 @@ try {
     console.log(`  Clients         ${customers.map(([p, n]) => `${n} (${p.slice(4)})`).join(', ')}`);
     console.log(`                  code secret des clients de démo : ${demoPin}`);
     console.log(`${line}\n  Notez ces mots de passe maintenant : ils ne seront plus affichés.\n${line}\n`);
+  } else if (args.bootstrap) {
+    // Mode « démarrage de production » : lit les paramètres dans les variables d'environnement (utile pour un hébergeur
+    // comme Render où la commande de construction tourne à chaque déploiement). Crée l'administrateur avec un mot de
+    // passe choisi (connexion directe, pas d'activation) et une première station. Idempotent : ne refait rien si un
+    // administrateur existe déjà dans la base.
+    const phone = process.env.MY_ADMIN_PHONE;
+    const name = process.env.MY_ADMIN_NAME;
+    const password = process.env.MY_ADMIN_PASSWORD;
+    const stationName = process.env.STATION_NAME || 'Station principale';
+    const stationCode = (process.env.STATION_CODE || 'ST1').toUpperCase();
+    if (!phone || !name || !password) {
+      fail('Il manque MY_ADMIN_PHONE, MY_ADMIN_NAME ou MY_ADMIN_PASSWORD dans les variables d’environnement.');
+    }
+    if (staffCount > 0) {
+      console.log('Administrateur déjà présent — rien à faire.');
+    } else {
+      let station = listStations(ctx).find((s) => s.code === stationCode);
+      if (!station) {
+        station = createStation(ctx, null, { code: stationCode, name: stationName });
+      }
+      const admin = await createStaff(ctx, null, { role: 'admin', phone, name, password });
+      console.log(`\n${line}\n  Base amorcée pour la production\n${line}`);
+      console.log(`  Administrateur  ${admin.phone}   (${admin.name})`);
+      console.log(`  Mot de passe    : celui défini dans la variable MY_ADMIN_PASSWORD`);
+      console.log(`  Première station : ${station.name} (${station.code})`);
+      console.log(`${line}\n  Connectez-vous dans l'application en mode « Personnel » avec votre numéro\n  et le mot de passe ci-dessus. Créez ensuite le gérant et les caissiers depuis\n  Gestion > Équipe : chacun recevra son propre code d'activation.\n${line}\n`);
+    }
   } else {
     if (!args['admin-phone'] || !args['admin-name']) {
       fail('Il manque --admin-phone et/ou --admin-name.\nExemple : npm run seed -- --admin-phone=77XXXXXXX --admin-name="Prénom Nom" --station-code=DK1 --station-name="Station Dakar 1"');
